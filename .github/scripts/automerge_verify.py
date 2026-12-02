@@ -24,10 +24,8 @@ Design rules enforced here
   ``docker`` and ``pip``; ``github_actions`` is never eligible.  File and
   line-level whitelists, major-version rejection and registry cooldowns are
   applied per ecosystem.
-* Dependabot security updates go to manual review. Offline checks found real
-  version and security updates sharing the same body shape, so until the
-  verifier can establish the update kind for the exact PR head, all Dependabot
-  PRs require manual review.
+* Dependabot security updates go to manual review. Only configured Go version
+  update groups with matching metadata in the signed head commit can qualify.
 * Go-toolchain PRs from ``watchtower-updater[bot]`` may be eligible only for a
   single same-minor patch increment (exactly ``+1``) that synchronises
   ``.go-version`` and all three Dockerfiles, with both the Go toolchain and the
@@ -60,8 +58,9 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache, partial
 from pathlib import Path
-from typing import Any, Mapping, Protocol, Sequence
+from typing import Any, Callable, Mapping, Protocol, Sequence
 
 # ``python -I`` removes the script directory from sys.path.  The sibling
 # cooldown module must be importable without relying on the caller's cwd.
@@ -223,6 +222,15 @@ _SECURITY_BODY_MARKERS = (
     "ghsa-",
     "github.com/advisories/",
     "severity:",
+)
+
+# The badge links to documentation with "vulnerabilities" in its URL.
+# Keep the image and its query in the text scanned for security markers.
+_COMPATIBILITY_BADGE_RE = re.compile(
+    r"(\[!\[Dependabot compatibility score\]\(https://dependabot-badges\.githubapp\.com/"
+    r"badges/compatibility_score\?[^()\s]+\)\])"
+    r"\(https://docs\.github\.com/en/github/managing-security-vulnerabilities/"
+    r"about-dependabot-security-updates#about-compatibility-scores\)"
 )
 
 
@@ -924,10 +932,10 @@ def _validate_go_require_upgrade(
 
 
 def _check_go_cooldown(
-    module: str, version: str, days: int, http_get: cooldown.HttpGet, now: datetime
+    module: str, version: str, days: int, lookup: Callable[[str, str], datetime], now: datetime
 ) -> None:
     try:
-        first_seen = cooldown.go_first_seen(module, version, http_get=http_get)
+        first_seen = lookup(module, version)
     except cooldown.CooldownError as exc:
         raise Ineligible(
             f"no trusted first-seen evidence for {_safe(module)}@{_safe(version)}: "
@@ -965,6 +973,14 @@ def _validate_go_mod_change(
             f"go.mod removes required module {_safe(min(removed_direct))}"
         )
 
+    # Modules released from the same monorepo often share index pages. Reuse
+    # successful responses only for this diff; each version still needs its own row.
+    lookup = partial(
+        cooldown.go_first_seen,
+        http_get=lru_cache(maxsize=16)(http_get),
+        now=now,
+        retry_budget=cooldown.GoIndexRetryBudget(),
+    )
     changes = 0
     for module in sorted(base_requires.keys() & head_requires.keys()):
         old_version = base_requires[module]
@@ -972,7 +988,7 @@ def _validate_go_mod_change(
         if old_version == new_version:
             continue
         days = _validate_go_require_upgrade(module, old_version, new_version)
-        _check_go_cooldown(module, new_version, days, http_get, now)
+        _check_go_cooldown(module, new_version, days, lookup, now)
         changes += 1
     _require(
         not removed or changes > 0,
@@ -983,7 +999,7 @@ def _validate_go_mod_change(
             module,
             head_requires[module],
             GO_NEW_MODULE_COOLDOWN_DAYS,
-            http_get,
+            lookup,
             now,
         )
         changes += 1
@@ -1568,7 +1584,7 @@ def _has_security_label(pr: dict) -> bool:
 
 
 def _has_security_markers(body: str) -> bool:
-    lowered = body.lower()
+    lowered = _COMPATIBILITY_BADGE_RE.sub(r"\1", body).lower()
     return any(marker in lowered for marker in _SECURITY_BODY_MARKERS)
 
 
