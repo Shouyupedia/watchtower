@@ -4,12 +4,16 @@
 from __future__ import annotations
 
 import bisect
+import io
 import json
 import sys
 import unittest
+import urllib.error
 import urllib.parse
+import urllib.response
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
@@ -341,6 +345,74 @@ class GoFirstSeenTests(unittest.TestCase):
             cooldown.go_first_seen(
                 "example.com/mod", "v1.0.0", http_get=http_get, max_requests=True  # type: ignore[arg-type]
             )
+
+
+class GoIndexRateLimitTests(unittest.TestCase):
+    proxy = "https://proxy.golang.org/example.com/mod/@v/v1.2.4.info"
+    index = "https://index.golang.org/index?since=2026-11-09T23%3A59%3A00Z&limit=2000"
+
+    def setUp(self):
+        self.open = self.enterContext(mock.patch.object(cooldown._OPENER, "open"))
+        self.sleep = self.enterContext(mock.patch.object(cooldown.time, "sleep"))
+
+    def lookup(self, *index_responses, max_requests=cooldown.DEFAULT_MAX_REQUESTS):
+        info = _json_bytes({"Version": "v1.2.4", "Time": "2026-11-10T00:00:00Z"})
+        self.open.side_effect = [
+            urllib.response.addinfourl(io.BytesIO(info), {}, self.proxy),
+            *index_responses,
+        ]
+        return cooldown.go_first_seen("example.com/mod", "v1.2.4", max_requests=max_requests)
+
+    def throttled(self, retry_after=None):
+        headers = {} if retry_after is None else {"Retry-After": retry_after}
+        return urllib.error.HTTPError(self.index, 429, "Too Many Requests", headers, None)
+
+    def test_retries_same_page_then_returns_exact_index_timestamp(self):
+        page = _ndjson([
+            {"Path": "example.com/mod", "Version": "v1.2.4", "Timestamp": NOW.isoformat()},
+        ])
+        with mock.patch.object(cooldown.time, "time", return_value=NOW.timestamp()):
+            observed = self.lookup(
+                self.throttled("3"),
+                self.throttled("Wed, 25 Nov 2026 12:00:08 GMT"),
+                urllib.response.addinfourl(io.BytesIO(page), {}, self.index),
+            )
+        self.assertEqual(observed, NOW)
+        self.assertEqual(self.sleep.call_args_list, [mock.call(3), mock.call(8)])
+        self.assertEqual(
+            [call.args[0].full_url for call in self.open.call_args_list],
+            [self.proxy, self.index, self.index, self.index],
+        )
+
+    def test_persistent_throttling_stops_at_retry_or_request_limit(self):
+        for budget, waits in [(2, []), (3, [5]), (40, [5, 15])]:
+            with self.subTest(budget=budget):
+                self.sleep.reset_mock()
+                self.open.reset_mock()
+                with self.assertRaisesRegex(cooldown.CooldownError, "HTTP 429"):
+                    self.lookup(*(self.throttled() for _ in range(3)), max_requests=budget)
+                self.assertEqual(self.sleep.call_args_list, [mock.call(s) for s in waits])
+                self.assertEqual(self.open.call_count, 2 + len(waits))
+
+    def test_does_not_retry_a_long_or_invalid_retry_after_or_a_non_429_error(self):
+        for error in (
+            self.throttled("3600"),
+            self.throttled("invalid"),
+            urllib.error.HTTPError(self.index, 404, "Not Found", {}, None),
+        ):
+            with self.subTest(error=str(error)):
+                self.open.reset_mock()
+                with self.assertRaises(cooldown.CooldownError):
+                    self.lookup(error)
+                self.assertEqual(self.open.call_count, 2)
+                self.sleep.assert_not_called()
+
+    def test_does_not_retry_an_unrelated_service(self):
+        self.open.side_effect = urllib.error.HTTPError(self.proxy, 429, "Too Many Requests", {}, None)
+        with self.assertRaisesRegex(cooldown.CooldownError, "HTTP 429"):
+            cooldown.go_first_seen("example.com/mod", "v1.2.4")
+        self.assertEqual(self.open.call_count, 1)
+        self.sleep.assert_not_called()
 
 
 class GoFirstSeenBisectTests(unittest.TestCase):

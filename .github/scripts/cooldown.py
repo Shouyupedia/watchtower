@@ -40,14 +40,17 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Callable, Iterable
 
 __all__ = [
     "CooldownError",
+    "GoIndexRetryBudget",
     "HttpGet",
     "go_first_seen",
     "docker_tag_info",
@@ -72,6 +75,11 @@ PYPI_URL = "https://pypi.org/pypi"
 # scan.  A version that cannot be located within this bound is a deliberate
 # fail-closed outcome, not an error to retry.
 DEFAULT_MAX_REQUESTS = 40
+# Short index throttles can clear during a lookup. Bound both additional
+# requests and server-requested waits within the verification job's time limit.
+INDEX_RETRY_DELAYS = (5, 15)
+MAX_INDEX_RETRY_DELAY = 60
+MAX_GROUP_RETRY_WAIT = 120
 # The index page size is capped by the service at 2000 entries.
 INDEX_PAGE_LIMIT = 2000
 # Full pages read forward from the hint before falling back to bisection.
@@ -101,6 +109,39 @@ _PYPI_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 class CooldownError(Exception):
     """Raised for any missing, ambiguous, unreachable, or malformed evidence."""
+
+
+class GoIndexRetryBudget:
+    """Share a bounded amount of retry sleep across a batch of Go lookups."""
+
+    def __init__(self):
+        self.remaining_seconds = MAX_GROUP_RETRY_WAIT
+
+    def wait(self, seconds):
+        if seconds > self.remaining_seconds:
+            raise CooldownError("Go index HTTP 429 exceeds the remaining retry wait budget")
+        self.remaining_seconds -= seconds
+        time.sleep(seconds)
+
+
+class _IndexRateLimited(CooldownError):
+    def __init__(self, url, retry_after):
+        super().__init__(f"HTTP 429 while fetching {url}")
+        self.retry_after = retry_after
+
+    def delay(self, fallback):
+        if self.retry_after is None:
+            return fallback
+        value = self.retry_after.strip()
+        if re.fullmatch(r"[0-9]+", value):
+            return float(value)
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            return max(0, retry_at.timestamp() - time.time())
+        except (ValueError, TypeError, OverflowError, OSError) as exc:
+            raise CooldownError("invalid Retry-After on HTTP 429 from Go index") from exc
 
 
 class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -147,7 +188,10 @@ def http_get(url: str) -> bytes:
     except CooldownError:
         raise
     except urllib.error.HTTPError as exc:
-        raise CooldownError(f"HTTP {exc.code} while fetching {url}") from exc
+        with exc:
+            if exc.code == 429 and url.startswith(f"{INDEX_URL}?"):
+                raise _IndexRateLimited(url, exc.headers.get("Retry-After")) from exc
+            raise CooldownError(f"HTTP {exc.code} while fetching {url}") from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise CooldownError(f"cannot reach {url}: {exc}") from exc
     if len(body) > MAX_RESPONSE_BYTES:
@@ -281,20 +325,31 @@ class _BudgetExhausted(CooldownError):
 class _BudgetedGet:
     """Wrap an :data:`HttpGet` so one lookup cannot exceed its request cap."""
 
-    def __init__(self, http_get, limit, what):
+    def __init__(self, http_get, limit, what, retry_budget):
         self._http_get = http_get
         self._limit = limit
         self._what = what
+        self._retry_budget = retry_budget
+        self._retry_delays = iter(INDEX_RETRY_DELAYS)
         self.used = 0
 
     def __call__(self, url):
-        if self.used >= self._limit:
-            raise _BudgetExhausted(
-                f"index.golang.org has no trusted record for {self._what} "
-                f"within {self._limit} request(s)"
-            )
-        self.used += 1
-        return self._http_get(url)
+        while self.used < self._limit:
+            self.used += 1
+            try:
+                return self._http_get(url)
+            except _IndexRateLimited as exc:
+                fallback = next(self._retry_delays, None)
+                if fallback is None or self.used == self._limit:
+                    raise
+                delay = exc.delay(fallback)
+                if delay > MAX_INDEX_RETRY_DELAY:
+                    raise
+                self._retry_budget.wait(delay)
+        raise _BudgetExhausted(
+            f"index.golang.org has no trusted record for {self._what} "
+            f"within {self._limit} request(s)"
+        )
 
 
 def _go_escaped(module, version):
@@ -405,6 +460,7 @@ def go_first_seen(
     http_get: HttpGet = http_get,
     max_requests: int = DEFAULT_MAX_REQUESTS,
     now: datetime | None = None,
+    retry_budget: GoIndexRetryBudget | None = None,
 ) -> datetime:
     """Return the trusted first-public-visibility time of a Go module version.
 
@@ -415,7 +471,8 @@ def go_first_seen(
 
     ``max_requests`` is a hard cap on every request this lookup makes (proxy,
     index and checksum database).  A lookup that needs more fails closed.
-    ``now`` bounds the bisection and defaults to the current time.
+    ``now`` bounds the bisection and defaults to the current time. Callers
+    checking a group can share one ``retry_budget`` across all its modules.
     """
     module = _validate_go_module(module)
     version = _validate_go_version(version)
@@ -428,7 +485,9 @@ def go_first_seen(
     if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
         raise CooldownError("now must be a timezone-aware datetime")
 
-    get = _BudgetedGet(http_get, max_requests, f"{module}@{version}")
+    if retry_budget is None:
+        retry_budget = GoIndexRetryBudget()
+    get = _BudgetedGet(http_get, max_requests, f"{module}@{version}", retry_budget)
     escaped_module, escaped_version = _go_escaped(module, version)
     info = _load_json_object(
         get(f"{PROXY_URL}/{escaped_module}/@v/{escaped_version}.info"),

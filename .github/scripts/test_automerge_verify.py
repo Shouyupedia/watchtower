@@ -1565,6 +1565,17 @@ class DependabotSignalTests(AutomergeTestCase):
             scenario.verify(signals=CALIBRATED), "no positive signal"
         )
 
+    def test_security_markers_in_badge_image_or_other_destination_still_veto(self) -> None:
+        body = fixture("dependabot_normal_pr.json")["body"]
+        for original, replacement in (
+            ("dependency-name=example.com/mod", "dependency-name=example.com/CVE-2026-1234"),
+            ("#about-compatibility-scores)", "#security-advisories)"),
+        ):
+            with self.subTest(replacement=replacement):
+                scenario = Scenario()
+                scenario.pr["body"] = body.replace(original, replacement)
+                self.assertRejected(scenario.verify(), "security-update metadata")
+
     def test_missing_body_rejected(self) -> None:
         scenario = Scenario()
         del scenario.pr["body"]
@@ -1838,7 +1849,7 @@ class GoModulesTests(AutomergeTestCase):
             scenario.verify(), "example.com/newdep@v0.1.0 has not been public for 7 days"
         )
 
-    def test_new_module_with_aged_evidence_is_eligible(self) -> None:
+    def test_aged_upgraded_and_new_modules_can_share_one_index_page(self) -> None:
         scenario = Scenario()
         head = go_mod_text(
             requires=(
@@ -1847,14 +1858,33 @@ class GoModulesTests(AutomergeTestCase):
             )
         )
         scenario.set_head_file("go.mod", head)
-        scenario.add_go_evidence(
-            "example.com/newdep",
-            "v0.1.0",
-            hint=NEWDEP_HINT,
-            trusted=TRUSTED_OLD,
+        scenario.http_map[go_info_url("example.com/newdep", "v0.1.0")] = jsonb(
+            {"Version": "v0.1.0", "Time": GO_HINT}
         )
+        page = go_index_url(GO_HINT)
+        scenario.http_map[page] += ndjson([
+            {"Path": "example.com/newdep", "Version": "v0.1.0", "Timestamp": TRUSTED_OLD},
+        ])
         decision = scenario.verify()
         self.assertEligible(decision, pr_number=42, head_sha=HEAD_SHA)
+        self.assertEqual(scenario.http.calls.count(page), 1)
+
+    def test_index_retry_wait_is_shared_by_upgraded_and_new_modules(self) -> None:
+        scenario = Scenario()
+        head = GO_MOD_HEAD + "\nrequire example.com/newdep v0.1.0\n"
+        scenario.add_go_evidence("example.com/newdep", "v0.1.0", hint=NEWDEP_HINT, trusted=TRUSTED_OLD)
+        throttles = {go_index_url(GO_HINT): 2, go_index_url(NEWDEP_HINT): 1}
+
+        def get(url):
+            if throttles.get(url, 0):
+                throttles[url] -= 1
+                raise cooldown._IndexRateLimited(url, "60")
+            return scenario.http_map[url]
+
+        with mock.patch.object(cooldown.time, "sleep") as sleep:
+            with self.assertRaisesRegex(av.Ineligible, r"newdep@v0\.1\.0.*retry wait budget"):
+                av._validate_go_mod_change(GO_MOD_BASE, head, get, NOW)
+        self.assertEqual(sleep.call_args_list, [mock.call(60), mock.call(60)])
 
     def test_malformed_go_mod_shapes_rejected(self) -> None:
         cases = {
