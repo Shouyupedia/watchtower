@@ -13,21 +13,29 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      contents: read
       pull-requests: read
     outputs:
-      numbers: ${{ steps.list.outputs.numbers }}
+      numbers: ${{ steps.plan.outputs.numbers }}
+      updates: ${{ steps.plan.outputs.updates }}
     steps:
-      - name: List open maintenance pull requests
-        id: list
+      - name: Checkout default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: .python-version
+      - name: Plan PR rechecks and Dependabot version checks
+        id: plan
         env:
-          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          numbers="$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?base=main&state=open&per_page=100" \
-            | jq -cs '[.[][] | select(.draft == false and .head.repo.full_name == env.GITHUB_REPOSITORY
-              and (.user.login == "dependabot[bot]" or .user.login == "watchtower-updater[bot]")) | .number]')"
-          printf 'numbers=%s\n' "$numbers" >> "$GITHUB_OUTPUT"
-          printf 'Open maintenance PRs: %s\n' "$numbers" >> "$GITHUB_STEP_SUMMARY"
+          python -I .github/scripts/automerge_verify.py --discover \
+            | jq -Rr '"<pre>" + @html + "</pre>"' | tee -a "$GITHUB_STEP_SUMMARY"
 
   recheck:
     needs: discover
@@ -41,7 +49,67 @@ jobs:
       contents: read
       checks: read
       actions: read
-      pull-requests: write # Only the isolated Dependabot rebase request needs write.
+      pull-requests: read
     uses: ./.github/workflows/automerge.yml
     with:
       pr_number: ${{ matrix.number }}
+
+  update:
+    name: Check ${{ matrix.package_ecosystem }} ${{ matrix.directory }} updates
+    needs: discover
+    if: github.ref == 'refs/heads/main' && needs.discover.outputs.updates != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.discover.outputs.updates) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # Required by POST /dependabot/updates. No repository code or App key.
+      pull-requests: read
+    steps:
+      - name: Request a Dependabot version check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ECOSYSTEM: ${{ matrix.package_ecosystem }}
+          DIRECTORY: ${{ matrix.directory }}
+          HEADS: ${{ toJSON(matrix.heads) }}
+        run: |
+          set -euo pipefail
+          case "$ECOSYSTEM:$DIRECTORY" in
+            gomod:/|gomod:/tools|gomod:/tools/actionlint|pip:/|docker:/dockerfiles) ;;
+            *) echo 'Unexpected Dependabot target' >&2; exit 1 ;;
+          esac
+          repo="repos/$GITHUB_REPOSITORY"
+          echo "### Dependabot: $ECOSYSTEM $DIRECTORY → main" >> "$GITHUB_STEP_SUMMARY"
+          # A single entry may cover several stale groups. One unchanged head suffices.
+          current="$(gh api --paginate "$repo/pulls?base=main&state=open&per_page=100" \
+            | jq -sr --argjson heads "$HEADS" 'any(.[][]; .draft == false
+              and .user.login == "dependabot[bot]" and .head.repo.full_name == env.GITHUB_REPOSITORY
+              and .head.sha == $heads[.number | tostring])')"
+          if [[ "$current" != true ]]; then
+            echo 'No verified PR head is still open and unchanged. Skipped.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if ! result="$(gh api -X POST "$repo/dependabot/updates" \
+            -H 'X-GitHub-Api-Version: 2026-03-10' \
+            -f package_ecosystem="$ECOSYSTEM" -f directory="$DIRECTORY" -f target_branch=main \
+            2>"$RUNNER_TEMP/dependabot.err")"; then
+            echo 'Version check request failed.' >> "$GITHUB_STEP_SUMMARY"
+            jq -Rrs '"<pre>" + @html + "</pre>"' "$RUNNER_TEMP/dependabot.err" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          # GitHub may return an existing job. PR refreshes can run in separate jobs.
+          job_id="$(jq -r '.job_id' <<< "$result")"
+          status="$(jq -r '.status' <<< "$result")"
+          if [[ ! "$job_id" =~ ^[1-9][0-9]*$ || ! "$status" =~ ^[a-z_]+$ ]]; then
+            echo 'Invalid Dependabot job response.' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/network/updates/$job_id"
+          echo "Version check [job $job_id]($url): $status" | tee -a "$GITHUB_STEP_SUMMARY"
+          if ! jq -e '.errors == [] and (.status == "queued" or .status == "in_progress" or .status == "completed")' <<< "$result" > /dev/null; then
+            jq -r '.errors[] | "<pre>" + (.message | @html) + "</pre>"' <<< "$result" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi

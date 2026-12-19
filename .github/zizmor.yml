@@ -22,7 +22,7 @@ rules:
     # actionlint v1.7.12 rejects the newer "$/..." syntax and requires "./..."
     # for local composite actions and reusable workflows.
     ignore:
-      - automerge-recheck.yml:45
+      - automerge-recheck.yml:53
       - ci.yml:246
       - docker-publish.yml:127
       - pull-request.yml:17

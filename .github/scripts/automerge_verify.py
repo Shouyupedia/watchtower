@@ -34,11 +34,12 @@ Usage
 -----
     python -I .github/scripts/automerge_verify.py \
         --event "$GITHUB_EVENT_PATH" --repo "$GITHUB_REPOSITORY"
+    python -I .github/scripts/automerge_verify.py --discover
+    python -I .github/scripts/automerge_verify.py --recheck-pr NUMBER
 
-The script always exits 0 after writing ``eligible=false`` for a rejected PR.
-It exits 2 only for command-line usage errors and 1 if the output file cannot
-be written.  The GitHub token is read from ``GITHUB_TOKEN`` or ``GH_TOKEN`` and
-is never printed.
+A rejected PR produces ``eligible=false`` and exit code 0. Discovery plans
+version checks separately from merge verification; it never authorizes a merge.
+The GitHub token is read from ``GITHUB_TOKEN`` or ``GH_TOKEN`` and is never printed.
 """
 
 from __future__ import annotations
@@ -249,7 +250,6 @@ class Decision:
     reason: str
     pr_number: int | None = None
     head_sha: str | None = None
-    rebase_pr: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1699,12 +1699,13 @@ def _parse_updated_dependencies(message: str) -> list[dict[str, str]]:
     return entries
 
 
-def _branch_group(head_ref: str) -> str | None:
+def _branch_group(head_ref: str) -> tuple[str, str] | None:
+    """Return the allow-listed ecosystem/directory key and group name."""
     directory, _, suffix = head_ref.removeprefix("dependabot/").rpartition("/")
     if head_ref.startswith("dependabot/"):
         for group in VERSION_UPDATE_GROUPS.get(directory, ()):
             if re.fullmatch(rf"{re.escape(group)}-[0-9a-f]{{10}}", suffix):
-                return group
+                return directory, group
     return None
 
 
@@ -1716,12 +1717,11 @@ def _check_group_signal(
     config_text: str,
 ) -> str:
     """Bind the signed group to the manifest directory, config and actual diff."""
-    groups = VERSION_UPDATE_GROUPS[directory]
-    group = _branch_group(head_ref)
-    _require(
-        group in groups,
-        f"branch {_safe(head_ref)} is not the {' or '.join(groups)} group branch",
-    )
+    branch = _branch_group(head_ref)
+    if branch is None or branch[0] != directory:
+        groups = VERSION_UPDATE_GROUPS[directory]
+        raise Ineligible(f"branch {_safe(head_ref)} is not the {' or '.join(groups)} group branch")
+    _, group = branch
     # A security-update group could reuse a name; refuse any such config.
     _require(
         "applies-to" not in config_text and "security-updates" not in config_text,
@@ -1914,6 +1914,65 @@ def _collect_changes(
     return merge_base_sha, base_tree, changes
 
 
+def _needs_version_check(client: GitHubGetter, ctx: EventContext, number: int) -> bool:
+    # Old CI or truncated group metadata can prevent a merge. Only ask Dependabot
+    # to refresh its own signed group; any new head must pass every merge gate.
+    pr = _find_target_pr(client, ctx)
+    _require(pr["number"] == number, "recheck PR number changed")
+    _require(pr["user"]["login"] == DEPENDABOT_AUTHOR, "not a Dependabot PR")
+    _require(pr["commits"] == 1, "grouped update must be a single commit")
+    _require(not _has_security_label(pr), "PR carries a security label")
+    _require(not _has_security_markers(pr["body"]), "security-update metadata")
+    commits = _check_identity_and_commits(client, ctx, pr)
+    # base.sha can remain at the old tip after another PR merges.
+    if commits[0]["parent"] == _current_main_sha(client, ctx.repo):
+        return False
+    _, _, changes = _collect_changes(client, ctx, pr, commits)
+    _check_sensitive_paths(changes)
+    _confirm_head_unchanged(client, ctx, number)
+    return True
+
+
+def _discover_rechecks(client: GitHubGetter, repo: str) -> tuple[list[int], list[dict]]:
+    """Plan one version check per Dependabot entry before expanding the PR matrix."""
+    _require(REPO_RE.fullmatch(repo) is not None, "repository is invalid")
+    pulls = _fetch_pages(client, f"/repos/{repo}/pulls", params={"state": "open", "base": "main"})
+    numbers = []
+    targets: dict[tuple[str, str], dict[int, str]] = {}
+    for pr in pulls:
+        author = (pr.get("user") or {}).get("login")
+        head = pr["head"]
+        if (
+            pr["draft"] is not False
+            or author not in ALLOWED_AUTHORS
+            or (head["repo"] or {}).get("full_name") != repo
+        ):
+            continue
+        number = _require_int(pr["number"], "PR number", minimum=1)
+        branch = _branch_group(head["ref"]) if author == DEPENDABOT_AUTHOR else None
+        if branch is None:
+            numbers.append(number)
+            continue
+        try:
+            ctx = EventContext(repo, _require_sha(head["sha"], "PR head sha"), head["ref"])
+            if not _needs_version_check(client, ctx, number):
+                numbers.append(number)
+                continue
+        except Ineligible as exc:
+            print(f"PR #{number} skipped: {_safe(str(exc))}")
+            continue
+        key, _ = branch
+        ecosystem, _, path = key.partition("/")
+        if ecosystem == "go_modules":
+            ecosystem = "gomod"
+        targets.setdefault((ecosystem, f"/{path}"), {})[number] = ctx.head_sha
+    updates = [
+        {"package_ecosystem": ecosystem, "directory": directory, "heads": heads}
+        for (ecosystem, directory), heads in targets.items()
+    ]
+    return numbers, updates
+
+
 def _verify(
     ctx: EventContext,
     client: GitHubGetter,
@@ -1924,28 +1983,13 @@ def _verify(
 ) -> Decision:
     pr = _find_target_pr(client, ctx)
     author = pr["user"]["login"]
-    commits = None
     if recheck_pr is not None:
         _require(pr["number"] == recheck_pr, "recheck PR number changed")
-        # Old CI may itself be broken by a vulnerability fixed on main. A rebase
-        # request is not a merge decision: the new head must pass every gate.
-        if author == DEPENDABOT_AUTHOR and pr["commits"] == 1 and _branch_group(ctx.head_branch):
-            commits = _check_identity_and_commits(client, ctx, pr)
-            # The PR's base.sha can remain at the old tip after another PR merges.
-            if commits[0]["parent"] != _current_main_sha(client, ctx.repo):
-                _require(not _has_security_label(pr), "PR carries a security label")
-                _require(not _has_security_markers(pr["body"]), "security-update metadata")
-                _confirm_head_unchanged(client, ctx, recheck_pr)
-                return Decision(
-                    False, "branch is behind main; waiting for Dependabot to rebase",
-                    head_sha=ctx.head_sha, rebase_pr=recheck_pr,
-                )
     # Report the specific failing job (e.g. CI / vuln) before the aggregate
     # workflow failure. Both checks are mandatory for a merge.
     _check_required_checks(client, ctx)
     _check_required_workflows(client, ctx)
-    if commits is None:
-        commits = _check_identity_and_commits(client, ctx, pr)
+    commits = _check_identity_and_commits(client, ctx, pr)
     merge_base_sha, base_tree, changes = _collect_changes(client, ctx, pr, commits)
     _check_sensitive_paths(changes)
 
@@ -2000,7 +2044,7 @@ def _verify(
         if group_signal is not None:
             _require(
                 commits[0]["parent"] == _current_main_sha(client, ctx.repo),
-                "branch is behind main; scheduled recheck will request a Dependabot rebase",
+                "branch is behind main; scheduled recheck will request a Dependabot version check",
             )
     elif author == UPDATER_AUTHOR:
         _require(pr["commits"] == 1, "toolchain update must be a single commit")
@@ -2093,16 +2137,9 @@ verify = verify_automerge
 # ---------------------------------------------------------------------------
 
 
-def _write_outputs(path: str | None, decision: Decision) -> None:
+def _write_outputs(path: str | None, values: Mapping[str, str]) -> None:
     if not path:
         return
-    values = {
-        "eligible": "true" if decision.eligible else "false",
-        "pr_number": str(decision.pr_number) if decision.pr_number is not None else "",
-        "head_sha": decision.head_sha or "",
-    }
-    if decision.rebase_pr is not None:
-        values["rebase_pr"] = str(decision.rebase_pr)
     try:
         with open(path, "a", encoding="utf-8") as handle:
             for key, value in values.items():
@@ -2125,6 +2162,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Fail-closed automerge verifier")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--event", default=os.environ.get("GITHUB_EVENT_PATH"))
+    source.add_argument("--discover", action="store_true", help="plan maintenance PR rechecks")
     source.add_argument("--recheck-pr", type=int, help="read the current PR head from GitHub")
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY"))
     parser.add_argument("--github-output", default=os.environ.get("GITHUB_OUTPUT"))
@@ -2141,13 +2179,30 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         now = datetime.now(timezone.utc)
 
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN", "")
+    if args.discover:
+        try:
+            numbers, updates = _discover_rechecks(GitHubApi(token), args.repo or "")
+        except Ineligible as exc:
+            print(f"Discovery failed: {_safe(str(exc))}", file=sys.stderr)
+            return 1
+        _write_outputs(args.github_output, {
+            "numbers": json.dumps(numbers),
+            "updates": json.dumps(updates),
+        })
+        print(f"PRs to recheck: {numbers}")
+        for update in updates:
+            prs = ", ".join(f"#{number}" for number in update["heads"])
+            target = f"{update['package_ecosystem']} {update['directory']}"
+            print(f"Behind main: {prs}; planned check: {target}")
+        return 0
+
     event = _read_event(args.event) if args.recheck_pr is None else None
     if isinstance(event, Decision):
         decision = event
     elif not args.repo:
         decision = Decision(False, "GITHUB_REPOSITORY is missing", None, None)
     else:
-        token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
         if not token:
             decision = Decision(False, "GitHub token is missing", None, None)
         else:
@@ -2174,7 +2229,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"automerge verify: eligible={'true' if decision.eligible else 'false'}: "
         f"{decision.reason}"
     )
-    _write_outputs(args.github_output, decision)
+    _write_outputs(args.github_output, {
+        "eligible": "true" if decision.eligible else "false",
+        "pr_number": str(decision.pr_number) if decision.pr_number is not None else "",
+        "head_sha": decision.head_sha or "",
+    })
     return 0
 
 

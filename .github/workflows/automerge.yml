@@ -52,7 +52,6 @@ jobs:
       eligible: ${{ steps.verify.outputs.eligible }}
       pr_number: ${{ steps.verify.outputs.pr_number }}
       head_sha: ${{ steps.verify.outputs.head_sha }}
-      rebase_pr: ${{ steps.verify.outputs.rebase_pr }}
     steps:
       # Trusted code only: the default branch, never the pull request head.
       - name: Checkout default branch
@@ -81,42 +80,6 @@ jobs:
           fi
           python -I .github/scripts/automerge_verify.py \
             --repo "$REPOSITORY" --github-output "$GITHUB_OUTPUT" "${args[@]}"
-
-  rebase:
-    name: Request a signed Dependabot rebase
-    needs: verify
-    if: needs.verify.outputs.rebase_pr != '' && needs.verify.outputs.eligible == 'false'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      pull-requests: write
-    steps:
-      - name: Ask Dependabot once per stale head
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ needs.verify.outputs.rebase_pr }}
-          HEAD_SHA: ${{ needs.verify.outputs.head_sha }}
-        run: |
-          set -euo pipefail
-          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
-          repo="repos/$GITHUB_REPOSITORY"
-          comments="$repo/issues/$PR_NUMBER/comments"
-          body="$(printf '@dependabot rebase\n\n<!-- automerge-rebase:%s -->' "$HEAD_SHA")"
-          sent="$(gh api --paginate "$comments?per_page=100" | jq -sr --arg body "$body" \
-            'any(.[][]; .user.login == "github-actions[bot]" and .body == $body)')"
-          if [[ "$sent" == true ]]; then
-            echo "Already requested a rebase of #$PR_NUMBER at $HEAD_SHA." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          current="$(gh api "$repo/pulls/$PR_NUMBER" --jq '
-            select(.state == "open" and .draft == false and .base.ref == "main"
-              and .user.login == "dependabot[bot]" and .head.repo.id == .base.repo.id) | .head.sha')"
-          if [[ "$current" != "$HEAD_SHA" ]]; then
-            echo "PR #$PR_NUMBER changed; no rebase requested." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          gh api --silent -X POST "$comments" -f body="$body"
-          echo "Requested Dependabot rebase of #$PR_NUMBER. Waiting for new CI." >> "$GITHUB_STEP_SUMMARY"
 
   merge:
     name: Merge verified pull request
