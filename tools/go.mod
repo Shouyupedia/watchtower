@@ -65,7 +65,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/credentials v1.22.1 // indirect
 	github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.15 // indirect
 	github.com/aws/aws-sdk-go-v2/feature/s3/manager v1.23.40 // indirect
-	github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager v0.6.6 // indirect
+	github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager v0.6.8 // indirect
 	github.com/aws/aws-sdk-go-v2/internal/configsources v1.5.18 // indirect
 	github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.8.18 // indirect
 	github.com/aws/aws-sdk-go-v2/internal/v4a v1.5.18 // indirect
