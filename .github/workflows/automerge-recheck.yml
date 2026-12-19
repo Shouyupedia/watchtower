@@ -1,0 +1,47 @@
+name: Recheck automerge
+
+on:
+  schedule:
+    - cron: '37 4 * * *'
+  workflow_dispatch: {}
+
+permissions: {}
+
+jobs:
+  discover:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      numbers: ${{ steps.list.outputs.numbers }}
+    steps:
+      - name: List open maintenance pull requests
+        id: list
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          numbers="$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?base=main&state=open&per_page=100" \
+            | jq -cs '[.[][] | select(.draft == false and .head.repo.full_name == env.GITHUB_REPOSITORY
+              and (.user.login == "dependabot[bot]" or .user.login == "watchtower-updater[bot]")) | .number]')"
+          printf 'numbers=%s\n' "$numbers" >> "$GITHUB_OUTPUT"
+          printf 'Open maintenance PRs: %s\n' "$numbers" >> "$GITHUB_STEP_SUMMARY"
+
+  recheck:
+    needs: discover
+    if: needs.discover.outputs.numbers != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        number: ${{ fromJSON(needs.discover.outputs.numbers) }}
+    permissions:
+      contents: read
+      checks: read
+      actions: read
+      pull-requests: write # Only the isolated Dependabot rebase request needs write.
+    uses: ./.github/workflows/automerge.yml
+    with:
+      pr_number: ${{ matrix.number }}
