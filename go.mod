@@ -11,7 +11,7 @@ require (
 	github.com/moby/moby/api v1.57.1
 	github.com/moby/moby/client v0.6.4
 	github.com/onsi/ginkgo v1.16.5
-	github.com/onsi/gomega v1.45.0
+	github.com/onsi/gomega v1.45.1
 	github.com/prometheus/client_golang v1.25.0
 	github.com/robfig/cron v1.2.0
 	github.com/sirupsen/logrus v1.10.2
@@ -61,8 +61,8 @@ require (
 	go.opentelemetry.io/otel/metric v1.47.0 // indirect
 	go.opentelemetry.io/otel/trace v1.47.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
-	golang.org/x/net v0.64.0 // indirect
-	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/net v0.65.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 	gopkg.in/tomb.v1 v1.0.0-20141024135613-dd632973f1e7 // indirect
 )
