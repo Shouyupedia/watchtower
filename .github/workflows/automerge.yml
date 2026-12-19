@@ -2,8 +2,8 @@ name: Automerge
 
 # Trusted automerge for allow-listed maintenance PRs.
 #
-# This workflow runs from the default branch via workflow_run and never checks
-# out or executes pull request code, and never downloads artifacts. The verify
+# Both completion events and scheduled rechecks run from the default branch.
+# Neither path executes pull request code nor downloads artifacts. The verify
 # job re-derives every fact it needs from the GitHub API and the upstream
 # registries (see .github/scripts/automerge_verify.py) and fails closed: any
 # missing or unexpected evidence produces eligible=false. Only the merge job,
@@ -17,24 +17,30 @@ on:
       - CodeQL
     types:
       - completed
+  workflow_call:
+    inputs:
+      pr_number:
+        required: true
+        type: number
 
 permissions: {}
 
 concurrency:
-  # Serialize decisions per target PR branch. Never cancel a run that may be
-  # in the middle of a merge; a newer completion simply queues behind it.
-  group: automerge-${{ github.event.workflow_run.head_branch }}
+  # Serialize scheduled and event-driven decisions without cancelling a merge.
+  group: automerge-${{ inputs.pr_number || github.event.workflow_run.pull_requests[0].number || github.event.workflow_run.head_branch }}
   cancel-in-progress: false
 
 jobs:
   verify:
     name: Verify automerge eligibility
-    # Only pull_request runs can be evidence for a PR; CodeQL push/schedule
-    # runs are ignored. The verifier repeats and tightens every one of these
-    # checks, so this condition only avoids pointless jobs.
+    # A recheck supplies a PR number, not a substitute for successful CI.
     if: >-
-      github.event.workflow_run.event == 'pull_request' &&
-      github.event.workflow_run.conclusion == 'success'
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'workflow_run' &&
+        github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.conclusion == 'success') ||
+       ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+        inputs.pr_number > 0))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -46,6 +52,7 @@ jobs:
       eligible: ${{ steps.verify.outputs.eligible }}
       pr_number: ${{ steps.verify.outputs.pr_number }}
       head_sha: ${{ steps.verify.outputs.head_sha }}
+      rebase_pr: ${{ steps.verify.outputs.rebase_pr }}
     steps:
       # Trusted code only: the default branch, never the pull request head.
       - name: Checkout default branch
@@ -65,13 +72,51 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
+          RECHECK_PR: ${{ inputs.pr_number }}
         run: |
           set -euo pipefail
-          # The verifier reads the event payload from GITHUB_EVENT_PATH and
-          # treats every value in it as untrusted input to cross-check.
+          args=()
+          if [[ "$GITHUB_EVENT_NAME" != workflow_run ]]; then
+            args+=(--recheck-pr "$RECHECK_PR")
+          fi
           python -I .github/scripts/automerge_verify.py \
-            --repo "$REPOSITORY" \
-            --github-output "$GITHUB_OUTPUT"
+            --repo "$REPOSITORY" --github-output "$GITHUB_OUTPUT" "${args[@]}"
+
+  rebase:
+    name: Request a signed Dependabot rebase
+    needs: verify
+    if: needs.verify.outputs.rebase_pr != '' && needs.verify.outputs.eligible == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Ask Dependabot once per stale head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.verify.outputs.rebase_pr }}
+          HEAD_SHA: ${{ needs.verify.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          repo="repos/$GITHUB_REPOSITORY"
+          comments="$repo/issues/$PR_NUMBER/comments"
+          body="$(printf '@dependabot rebase\n\n<!-- automerge-rebase:%s -->' "$HEAD_SHA")"
+          sent="$(gh api --paginate "$comments?per_page=100" | jq -sr --arg body "$body" \
+            'any(.[][]; .user.login == "github-actions[bot]" and .body == $body)')"
+          if [[ "$sent" == true ]]; then
+            echo "Already requested a rebase of #$PR_NUMBER at $HEAD_SHA." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          current="$(gh api "$repo/pulls/$PR_NUMBER" --jq '
+            select(.state == "open" and .draft == false and .base.ref == "main"
+              and .user.login == "dependabot[bot]" and .head.repo.id == .base.repo.id) | .head.sha')"
+          if [[ "$current" != "$HEAD_SHA" ]]; then
+            echo "PR #$PR_NUMBER changed; no rebase requested." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          gh api --silent -X POST "$comments" -f body="$body"
+          echo "Requested Dependabot rebase of #$PR_NUMBER. Waiting for new CI." >> "$GITHUB_STEP_SUMMARY"
 
   merge:
     name: Merge verified pull request
@@ -133,17 +178,19 @@ jobs:
           http_status="$(printf '%s\n' "$response" | sed -n '1s#^HTTP/[0-9.]* \([0-9][0-9][0-9]\).*#\1#p')"
 
           if [ "$rc" -eq 0 ] && [ "$http_status" = "200" ]; then
-            echo "Merged pull request #${PR_NUMBER} at ${HEAD_SHA}"
+            echo "Merged pull request #${PR_NUMBER} at ${HEAD_SHA}" | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
 
-          # Only an actual HTTP 405 (not mergeable now) or 409 (head SHA no
-          # longer matches) is an expected, non-retried outcome.
+          # Never retry the same decision. Re-evaluate fresh evidence on the next run.
           if [ "$http_status" = "405" ] || [ "$http_status" = "409" ]; then
-            echo "Pull request #${PR_NUMBER} was not merged (HTTP ${http_status}); not retrying."
+            message="PR #${PR_NUMBER} not merged (HTTP ${http_status}): merge blocked or head changed."
+            echo "::warning::$message"
+            echo "$message" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
 
+          echo "PR #${PR_NUMBER} merge failed (HTTP ${http_status})." >> "$GITHUB_STEP_SUMMARY"
           echo "merge request failed (exit ${rc}, HTTP status '${http_status}')" >&2
           cat "$err_file" >&2
           exit 1

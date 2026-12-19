@@ -26,11 +26,27 @@ updates:
       semver-major-days: 30
     allow:
       - dependency-type: "all"
+    open-pull-requests-limit: 8
+    # First match wins. Keep the catch-all last so large SDK updates do not
+    # truncate the signed dependency metadata for unrelated packages.
     groups:
+      tools-aws:
+        patterns: ["github.com/aws/*"]
+        update-types: ["minor", "patch"]
+      tools-cloud:
+        patterns: ["github.com/Azure/*", "cloud.google.com/*", "google.golang.org/*", "github.com/google*/*", "github.com/GoogleCloudPlatform/*"]
+        update-types: ["minor", "patch"]
+      tools-openapi:
+        patterns: ["github.com/go-openapi/*"]
+        update-types: ["minor", "patch"]
+      tools-runtime:
+        patterns: ["golang.org/*", "go.opentelemetry.io/*", "github.com/docker/*", "github.com/moby/*"]
+        update-types: ["minor", "patch"]
+      tools-signing:
+        patterns: ["github.com/sigstore/*", "github.com/secure-systems-lab/*", "github.com/theupdateframework/*", "github.com/ipfs/*"]
+        update-types: ["minor", "patch"]
       tools-minor-patch:
-        update-types:
-          - "minor"
-          - "patch"
+        update-types: ["minor", "patch"]
 
   # actionlint lives in its own module: v1.7.12 only builds against
   # go.yaml.in/yaml/v4 rc.3, while goreleaser in /tools needs rc.6.
@@ -57,6 +73,9 @@ updates:
       interval: "weekly"
     cooldown:
       default-days: 7
+    groups:
+      docker-digests:
+        patterns: ["*"]
     ignore:
       - dependency-name: "golang"
         update-types:

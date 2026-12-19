@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Independent, fail-closed automerge verifier for ``automerge.yml``.
 
-The workflow lives on ``main`` and is triggered by ``workflow_run`` after the
-``Pull Request`` or ``CodeQL`` workflow completes.  It never checks out PR
-code and never consumes PR artifacts.  This module re-derives every fact it
-needs from the GitHub API and from authoritative package registries.
+The workflow runs on ``main`` after ``Pull Request`` or ``CodeQL`` completes
+and on scheduled rechecks. It never checks out PR code or consumes PR artifacts.
+Both entry points re-derive all evidence from GitHub and upstream registries.
 
 Design rules enforced here
 --------------------------
@@ -12,8 +11,8 @@ Design rules enforced here
   ``eligible=False`` with a short reason; the workflow job itself still exits
   successfully so the PR simply waits for a human reviewer.
 * A PR is bound to exactly one open, non-draft PR in this repository whose
-  live ``head.sha`` equals the ``workflow_run.head_sha``.  Workflow runs,
-  check runs, commits, trees and blobs are all read for that same SHA.
+  live ``head.sha`` equals the event SHA or the SHA fetched for a recheck.
+  Workflow runs, check runs, commits, trees and blobs must match that SHA.
 * The commit chain must be linear, every commit must be signature-verified,
   authored by the PR robot, committed by ``web-flow`` or that robot, and the
   chain must start at the merge base.  Go-toolchain PRs must additionally be
@@ -24,7 +23,7 @@ Design rules enforced here
   ``docker`` and ``pip``; ``github_actions`` is never eligible.  File and
   line-level whitelists, major-version rejection and registry cooldowns are
   applied per ecosystem.
-* Dependabot security updates go to manual review. Only configured Go version
+* Dependabot security updates go to manual review. Only configured version
   update groups with matching metadata in the signed head commit can qualify.
 * Go-toolchain PRs from ``watchtower-updater[bot]`` may be eligible only for a
   single same-minor patch increment (exactly ``+1``) that synchronises
@@ -47,6 +46,7 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import html
 import json
 import os
 import re
@@ -57,7 +57,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
@@ -193,11 +193,16 @@ CALIBRATED_NORMAL_UPDATE_SIGNALS: frozenset[str] = frozenset(
 )
 
 DEPENDABOT_CONFIG_FILE = ".github/dependabot.yml"
-# Version-update groups in dependabot.yml, keyed by Go module root.
-GO_VERSION_UPDATE_GROUPS = {
-    ".": "go-minor-patch",
-    "tools": "tools-minor-patch",
-    "tools/actionlint": "actionlint-minor-patch",
+# Version-update groups keyed by Dependabot ecosystem and manifest directory.
+VERSION_UPDATE_GROUPS = {
+    "go_modules": ("go-minor-patch",),
+    "go_modules/tools": (
+        "tools-aws", "tools-cloud", "tools-openapi", "tools-runtime",
+        "tools-signing", "tools-minor-patch",
+    ),
+    "go_modules/tools/actionlint": ("actionlint-minor-patch",),
+    "pip": ("pip-minor-patch",),
+    "docker/dockerfiles": ("docker-digests",),
 }
 GROUP_UPDATE_TYPES = frozenset(
     {"version-update:semver-minor", "version-update:semver-patch"}
@@ -244,6 +249,7 @@ class Decision:
     reason: str
     pr_number: int | None = None
     head_sha: str | None = None
+    rebase_pr: int | None = None
 
 
 @dataclass(frozen=True)
@@ -251,7 +257,6 @@ class EventContext:
     repo: str
     head_sha: str
     head_branch: str
-    run_name: str
 
 
 @dataclass(frozen=True)
@@ -479,7 +484,23 @@ def _parse_event(event: Any, repo: Any) -> EventContext:
     head_repo_name = _require_str(head_repository.get("full_name"), "head_repository.full_name")
     _require(isinstance(repo, str) and bool(REPO_RE.match(repo)), "repository is invalid")
     _require(head_repo_name == repo, "workflow run head repository is not this repository")
-    return EventContext(repo=repo, head_sha=head_sha, head_branch=head_branch, run_name=run_name)
+    return EventContext(repo, head_sha, head_branch)
+
+
+def _recheck_context(client: GitHubGetter, repo: str, number: int) -> EventContext:
+    # The discovery job supplies only a number, never an eligibility decision.
+    _require(REPO_RE.fullmatch(repo) is not None, "repository is invalid")
+    _require_int(number, "recheck PR number", minimum=1)
+    pr = _require_dict(client.get(f"/repos/{repo}/pulls/{number}"), "recheck PR")
+    head = _require_dict(pr.get("head"), "recheck PR head")
+    ctx = EventContext(
+        repo,
+        _require_sha(head.get("sha"), "recheck PR head sha"),
+        _require_str(head.get("ref"), "recheck PR head branch"),
+    )
+    _validate_pr_shape(pr, ctx)
+    _require(pr["number"] == number, "recheck PR number mismatch")
+    return ctx
 
 
 def _validate_pr_shape(pr: Any, ctx: EventContext) -> dict:
@@ -931,6 +952,12 @@ def _validate_go_require_upgrade(
     return GO_PATCH_COOLDOWN_DAYS
 
 
+def _require_aged(observed: datetime, days: int, now: datetime, reason: str) -> None:
+    if not cooldown.is_aged(observed, days, now):
+        deadline = observed.astimezone(timezone.utc) + timedelta(days=days)
+        raise Ineligible(f"{reason}; cooldown ends {deadline.isoformat()}")
+
+
 def _check_go_cooldown(
     module: str, version: str, days: int, lookup: Callable[[str, str], datetime], now: datetime
 ) -> None:
@@ -941,8 +968,8 @@ def _check_go_cooldown(
             f"no trusted first-seen evidence for {_safe(module)}@{_safe(version)}: "
             f"{_safe(exc)}"
         ) from exc
-    _require(
-        cooldown.is_aged(first_seen, days, now),
+    _require_aged(
+        first_seen, days, now,
         f"{_safe(module)}@{_safe(version)} has not been public for {days} days",
     )
 
@@ -1129,8 +1156,8 @@ def _check_docker_cooldown(
         digest == f"sha256:{expected_digest}",
         f"Docker Hub digest for {_safe(tag)} does not match the PR",
     )
-    _require(
-        cooldown.is_aged(last_pushed, DOCKER_COOLDOWN_DAYS, now),
+    _require_aged(
+        last_pushed, DOCKER_COOLDOWN_DAYS, now,
         f"Docker tag {_safe(tag)} has not been public for "
         f"{DOCKER_COOLDOWN_DAYS} days",
     )
@@ -1255,8 +1282,8 @@ def _check_pip_cooldown(
             f"no trusted PyPI evidence for {_safe(name)}=={_safe(version)}: "
             f"{_safe(exc)}"
         ) from exc
-    _require(
-        cooldown.is_aged(last_upload, PIP_COOLDOWN_DAYS, now),
+    _require_aged(
+        last_upload, PIP_COOLDOWN_DAYS, now,
         f"{_safe(name)}=={_safe(version)} has a file uploaded less than "
         f"{PIP_COOLDOWN_DAYS} days ago",
     )
@@ -1267,7 +1294,7 @@ def _validate_pip_change(
     head_text: str,
     http_get: cooldown.HttpGet,
     now: datetime,
-) -> None:
+) -> set[str]:
     base_packages = _parse_requirements_lock(base_text, f"base {PIP_FILE}")
     head_packages = _parse_requirements_lock(head_text, f"head {PIP_FILE}")
     removed = set(base_packages) - set(head_packages)
@@ -1275,7 +1302,7 @@ def _validate_pip_change(
         raise Ineligible(
             f"{PIP_FILE} removes package {_safe(sorted(removed)[0])}"
         )
-    changes = 0
+    changes = set()
     for name in sorted(base_packages):
         old_version, old_hashes = base_packages[name]
         new_version, new_hashes = head_packages[name]
@@ -1303,12 +1330,13 @@ def _validate_pip_change(
             "is not an upgrade",
         )
         _check_pip_cooldown(name, new_version, new_hashes, http_get, now)
-        changes += 1
+        changes.add(name)
     for name in sorted(set(head_packages) - set(base_packages)):
         version, hashes = head_packages[name]
         _check_pip_cooldown(name, version, hashes, http_get, now)
-        changes += 1
-    _require(changes > 0, f"{PIP_FILE} has no allowed package change")
+        changes.add(name)
+    _require(bool(changes), f"{PIP_FILE} has no allowed package change")
+    return changes
 
 
 # ---------------------------------------------------------------------------
@@ -1533,7 +1561,7 @@ def _validate_dependabot_docker(
     texts: dict[str, tuple[str | None, str | None]],
     http_get: cooldown.HttpGet,
     now: datetime,
-) -> None:
+) -> set[str]:
     _require(bool(changes), "docker update changes no Dockerfile")
     verified: dict[tuple[str, str], str] = {}
     for change in changes:
@@ -1559,6 +1587,7 @@ def _validate_dependabot_docker(
         verified[key] = digest
     for (repository, tag), digest in sorted(verified.items()):
         _check_docker_cooldown(repository, tag, digest, http_get, now)
+    return {repository for repository, _ in verified}
 
 
 def _validate_dependabot_pip(
@@ -1566,14 +1595,14 @@ def _validate_dependabot_pip(
     texts: dict[str, tuple[str | None, str | None]],
     http_get: cooldown.HttpGet,
     now: datetime,
-) -> None:
+) -> set[str]:
     _require(len(changes) == 1, "pip update must change exactly one file")
     change = changes[0]
     _require(change.path == PIP_FILE, f"pip update changes {_safe(change.path)}")
     _require_modified_mode(change)
     base_text, head_text = texts[PIP_FILE]
     _require(base_text is not None and head_text is not None, f"{PIP_FILE} content is missing")
-    _validate_pip_change(base_text, head_text, http_get, now)
+    return _validate_pip_change(base_text, head_text, http_get, now)
 
 
 def _has_security_label(pr: dict) -> bool:
@@ -1670,20 +1699,28 @@ def _parse_updated_dependencies(message: str) -> list[dict[str, str]]:
     return entries
 
 
-def _check_go_group_signal(
+def _branch_group(head_ref: str) -> str | None:
+    directory, _, suffix = head_ref.removeprefix("dependabot/").rpartition("/")
+    if head_ref.startswith("dependabot/"):
+        for group in VERSION_UPDATE_GROUPS.get(directory, ()):
+            if re.fullmatch(rf"{re.escape(group)}-[0-9a-f]{{10}}", suffix):
+                return group
+    return None
+
+
+def _check_group_signal(
     head_ref: str,
-    message: str,
-    root: str,
-    changed_modules: set[str],
+    entries: list[dict[str, str]],
+    directory: str,
+    changed: set[str],
     config_text: str,
 ) -> str:
-    """Return the group signal for a verified Go version-update group PR."""
-    group = GO_VERSION_UPDATE_GROUPS[root]
-    directory = "" if root == "." else f"{root}/"
-    branch_re = rf"dependabot/go_modules/{re.escape(directory + group)}-[0-9a-f]{{10}}"
+    """Bind the signed group to the manifest directory, config and actual diff."""
+    groups = VERSION_UPDATE_GROUPS[directory]
+    group = _branch_group(head_ref)
     _require(
-        re.fullmatch(branch_re, head_ref) is not None,
-        f"branch {_safe(head_ref)} is not the {group} group branch",
+        group in groups,
+        f"branch {_safe(head_ref)} is not the {' or '.join(groups)} group branch",
     )
     # A security-update group could reuse a name; refuse any such config.
     _require(
@@ -1696,9 +1733,13 @@ def _check_go_group_signal(
         f"trusted {DEPENDABOT_CONFIG_FILE} does not define group {group}",
     )
     names: set[str] = set()
-    for entry in _parse_updated_dependencies(message):
+    for entry in entries:
         name = entry.get("dependency-name")
         _require(name is not None, "updated-dependencies entry has no dependency-name")
+        if directory == "pip":
+            name = _normalize_package_name(name)
+        elif directory == "docker/dockerfiles" and "/" not in name:
+            name = f"library/{name}"
         _require(name not in names, f"{_safe(name)} is listed twice")
         names.add(name)
         _require(
@@ -1710,9 +1751,10 @@ def _check_go_group_signal(
             f"{_safe(name)} update-type {_safe(entry.get('update-type'))} "
             "is not minor or patch",
         )
+        manifest = "go.mod" if directory.startswith("go_modules") else directory
         _require(
-            name in changed_modules,
-            f"{_safe(name)} is listed but not upgraded in go.mod",
+            name in changed,
+            f"{_safe(name)} is listed but not upgraded in {manifest}",
         )
     return DEPENDABOT_GROUP_SIGNAL
 
@@ -1833,8 +1875,8 @@ def _validate_toolchain_changes(
             "no trusted first-seen evidence for the Go toolchain: "
             f"{_safe(exc)}"
         ) from exc
-    _require(
-        cooldown.is_aged(first_seen, TOOLCHAIN_COOLDOWN_DAYS, now),
+    _require_aged(
+        first_seen, TOOLCHAIN_COOLDOWN_DAYS, now,
         f"Go toolchain {_safe(new_text)} has not been public for "
         f"{TOOLCHAIN_COOLDOWN_DAYS} days",
     )
@@ -1873,22 +1915,39 @@ def _collect_changes(
 
 
 def _verify(
-    event: Any,
+    ctx: EventContext,
     client: GitHubGetter,
     http_get: cooldown.HttpGet,
     now: datetime,
-    repo: str,
     calibrated_signals: frozenset[str] | set[str],
-) -> tuple[int, str]:
-    ctx = _parse_event(event, repo)
+    recheck_pr: int | None,
+) -> Decision:
     pr = _find_target_pr(client, ctx)
-    _check_required_workflows(client, ctx)
+    author = pr["user"]["login"]
+    commits = None
+    if recheck_pr is not None:
+        _require(pr["number"] == recheck_pr, "recheck PR number changed")
+        # Old CI may itself be broken by a vulnerability fixed on main. A rebase
+        # request is not a merge decision: the new head must pass every gate.
+        if author == DEPENDABOT_AUTHOR and pr["commits"] == 1 and _branch_group(ctx.head_branch):
+            commits = _check_identity_and_commits(client, ctx, pr)
+            if commits[0]["parent"] != pr["base"]["sha"]:
+                _require(not _has_security_label(pr), "PR carries a security label")
+                _require(not _has_security_markers(pr["body"]), "security-update metadata")
+                _confirm_head_unchanged(client, ctx, recheck_pr)
+                return Decision(
+                    False, "branch is behind main; waiting for Dependabot to rebase",
+                    head_sha=ctx.head_sha, rebase_pr=recheck_pr,
+                )
+    # Report the specific failing job (e.g. CI / vuln) before the aggregate
+    # workflow failure. Both checks are mandatory for a merge.
     _check_required_checks(client, ctx)
-    commits = _check_identity_and_commits(client, ctx, pr)
+    _check_required_workflows(client, ctx)
+    if commits is None:
+        commits = _check_identity_and_commits(client, ctx, pr)
     merge_base_sha, base_tree, changes = _collect_changes(client, ctx, pr, commits)
     _check_sensitive_paths(changes)
 
-    author = pr["user"]["login"]
     blob_cache: dict[str, str] = {}
     if author == DEPENDABOT_AUTHOR:
         ecosystem = _parse_dependabot_ecosystem(pr["head"]["ref"])
@@ -1905,29 +1964,36 @@ def _verify(
         else:  # pragma: no cover - _parse_dependabot_ecosystem already rejects
             raise Ineligible("unsupported ecosystem")
         texts = _texts_for(changes, set(paths), client, ctx.repo, blob_cache)
-        group_signal = None
+        message = commits[-1]["raw"]["commit"].get("message")
+        entries = None
+        if isinstance(message, str) and "dependency-group:" in message:
+            _require(len(commits) == 1, "grouped update must be a single commit")
+            # Reject truncated metadata before doing any registry lookups.
+            entries = _parse_updated_dependencies(message)
+
         if ecosystem == "go_modules":
-            root, changed_modules = _validate_dependabot_go_modules(
-                changes, texts, http_get, now
-            )
-            message = commits[-1]["raw"]["commit"].get("message")
-            if isinstance(message, str) and "dependency-group:" in message:
-                _require(len(commits) == 1, "grouped update must be a single commit")
-                config_entry = base_tree.get(DEPENDABOT_CONFIG_FILE)
-                _require(
-                    config_entry is not None,
-                    f"merge base has no {DEPENDABOT_CONFIG_FILE}",
-                )
-                config_text = _fetch_blob_text(
-                    client, ctx.repo, config_entry[1], blob_cache
-                )
-                group_signal = _check_go_group_signal(
-                    pr["head"]["ref"], message, root, changed_modules, config_text
-                )
+            root, changed = _validate_dependabot_go_modules(changes, texts, http_get, now)
+            directory = "go_modules" if root == "." else f"go_modules/{root}"
         elif ecosystem == "docker":
-            _validate_dependabot_docker(changes, texts, http_get, now)
+            directory = "docker/dockerfiles"
+            changed = _validate_dependabot_docker(changes, texts, http_get, now)
         else:
-            _validate_dependabot_pip(changes, texts, http_get, now)
+            directory = "pip"
+            changed = _validate_dependabot_pip(changes, texts, http_get, now)
+
+        group_signal = None
+        if entries is not None:
+            config_entry = base_tree.get(DEPENDABOT_CONFIG_FILE)
+            _require(
+                config_entry is not None,
+                f"merge base has no {DEPENDABOT_CONFIG_FILE}",
+            )
+            config_text = _fetch_blob_text(
+                client, ctx.repo, config_entry[1], blob_cache
+            )
+            group_signal = _check_group_signal(
+                ctx.head_branch, entries, directory, changed, config_text
+            )
         _check_dependabot_update_kind(pr, calibrated_signals, group_signal)
     elif author == UPDATER_AUTHOR:
         _require(pr["commits"] == 1, "toolchain update must be a single commit")
@@ -1947,7 +2013,7 @@ def _verify(
         raise Ineligible("author is not allowed")
 
     _confirm_head_unchanged(client, ctx, pr["number"])
-    return pr["number"], ctx.head_sha
+    return Decision(True, "all automerge checks passed", pr["number"], ctx.head_sha)
 
 
 def _confirm_head_unchanged(client: GitHubGetter, ctx: EventContext, number: int) -> None:
@@ -1970,9 +2036,10 @@ def verify_automerge(
     http_get: cooldown.HttpGet = cooldown.http_get,
     now: datetime | None = None,
     repo: str | None = None,
+    recheck_pr: int | None = None,
     calibrated_signals: frozenset[str] | set[str] = CALIBRATED_NORMAL_UPDATE_SIGNALS,
 ) -> Decision:
-    """Return the fail-closed automerge decision for a ``workflow_run`` event."""
+    """Verify a completion event or independently recheck an open PR by number."""
     head_sha = None
     if isinstance(event, dict):
         run = event.get("workflow_run")
@@ -1990,10 +2057,12 @@ def verify_automerge(
                 repo = repository["full_name"]
         if not isinstance(repo, str):
             raise Ineligible("repository is missing")
-        pr_number, verified_sha = _verify(
-            event, client, http_get, now, repo, calibrated_signals
-        )
-        return Decision(True, "all automerge checks passed", pr_number, verified_sha)
+        if recheck_pr is None:
+            ctx = _parse_event(event, repo)
+        else:
+            ctx = _recheck_context(client, repo, recheck_pr)
+        head_sha = ctx.head_sha
+        return _verify(ctx, client, http_get, now, calibrated_signals, recheck_pr)
     except Ineligible as exc:
         return Decision(False, _safe(str(exc)), None, head_sha)
     except cooldown.CooldownError as exc:
@@ -2025,6 +2094,8 @@ def _write_outputs(path: str | None, decision: Decision) -> None:
         "pr_number": str(decision.pr_number) if decision.pr_number is not None else "",
         "head_sha": decision.head_sha or "",
     }
+    if decision.rebase_pr is not None:
+        values["rebase_pr"] = str(decision.rebase_pr)
     try:
         with open(path, "a", encoding="utf-8") as handle:
             for key, value in values.items():
@@ -2045,7 +2116,9 @@ def _read_event(path: str | None) -> Decision | Any:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Fail-closed automerge verifier")
-    parser.add_argument("--event", default=os.environ.get("GITHUB_EVENT_PATH"))
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--event", default=os.environ.get("GITHUB_EVENT_PATH"))
+    source.add_argument("--recheck-pr", type=int, help="read the current PR head from GitHub")
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY"))
     parser.add_argument("--github-output", default=os.environ.get("GITHUB_OUTPUT"))
     parser.add_argument("--now", help="timezone-aware ISO-8601 time (for tests)")
@@ -2061,7 +2134,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         now = datetime.now(timezone.utc)
 
-    event = _read_event(args.event)
+    event = _read_event(args.event) if args.recheck_pr is None else None
     if isinstance(event, Decision):
         decision = event
     elif not args.repo:
@@ -2077,8 +2150,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 decision = Decision(False, _safe(str(exc)), None, None)
             else:
                 decision = verify_automerge(
-                    event, client=client, now=now, repo=args.repo
+                    event, client=client, now=now, repo=args.repo, recheck_pr=args.recheck_pr
                 )
+
+    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+        status = "Eligible for merge" if decision.eligible else "Not merged"
+        number = args.recheck_pr or decision.pr_number
+        target = f"PR #{number}" if number else "Automerge"
+        with open(summary, "a", encoding="utf-8") as handle:
+            handle.write(f"### {target}: {status}\n\n")
+            if decision.head_sha:
+                handle.write(f"Head: `{decision.head_sha}`\n\n")
+            handle.write(f"<pre>{html.escape(decision.reason)}</pre>\n")
 
     print(
         f"automerge verify: eligible={'true' if decision.eligible else 'false'}: "
