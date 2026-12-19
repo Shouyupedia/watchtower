@@ -27,7 +27,7 @@ jobs:
             | jq -cs '[.[][] | select(.draft == false and .head.repo.full_name == env.GITHUB_REPOSITORY
               and (.user.login == "dependabot[bot]" or .user.login == "watchtower-updater[bot]")) | .number]')"
           printf 'numbers=%s\n' "$numbers" >> "$GITHUB_OUTPUT"
-          printf 'Open maintenance PRs: `%s`\n' "$numbers" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Open maintenance PRs: %s\n' "$numbers" >> "$GITHUB_STEP_SUMMARY"
 
   recheck:
     needs: discover
