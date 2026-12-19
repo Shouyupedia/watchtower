@@ -27,8 +27,6 @@ updates:
     allow:
       - dependency-type: "all"
     open-pull-requests-limit: 8
-    # First match wins. Keep the catch-all last so large SDK updates do not
-    # truncate the signed dependency metadata for unrelated packages.
     groups:
       tools-aws:
         patterns: ["github.com/aws/*"]
@@ -46,6 +44,8 @@ updates:
         patterns: ["github.com/sigstore/*", "github.com/secure-systems-lab/*", "github.com/theupdateframework/*", "github.com/ipfs/*"]
         update-types: ["minor", "patch"]
       tools-minor-patch:
+        # Without an explicit "*", this group outranks the path patterns above.
+        patterns: ["*"]
         update-types: ["minor", "patch"]
 
   # actionlint lives in its own module: v1.7.12 only builds against
