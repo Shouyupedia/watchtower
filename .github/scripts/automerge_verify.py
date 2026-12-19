@@ -1931,7 +1931,8 @@ def _verify(
         # request is not a merge decision: the new head must pass every gate.
         if author == DEPENDABOT_AUTHOR and pr["commits"] == 1 and _branch_group(ctx.head_branch):
             commits = _check_identity_and_commits(client, ctx, pr)
-            if commits[0]["parent"] != pr["base"]["sha"]:
+            # The PR's base.sha can remain at the old tip after another PR merges.
+            if commits[0]["parent"] != _current_main_sha(client, ctx.repo):
                 _require(not _has_security_label(pr), "PR carries a security label")
                 _require(not _has_security_markers(pr["body"]), "security-update metadata")
                 _confirm_head_unchanged(client, ctx, recheck_pr)
@@ -1995,6 +1996,12 @@ def _verify(
                 ctx.head_branch, entries, directory, changed, config_text
             )
         _check_dependabot_update_kind(pr, calibrated_signals, group_signal)
+        # Registry lookups can outlast a concurrent merge on another branch.
+        if group_signal is not None:
+            _require(
+                commits[0]["parent"] == _current_main_sha(client, ctx.repo),
+                "branch is behind main; scheduled recheck will request a Dependabot rebase",
+            )
     elif author == UPDATER_AUTHOR:
         _require(pr["commits"] == 1, "toolchain update must be a single commit")
         main_sha = _current_main_sha(client, ctx.repo)
