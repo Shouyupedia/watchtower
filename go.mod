@@ -11,7 +11,7 @@ require (
 	github.com/moby/moby/api v1.57.1
 	github.com/moby/moby/client v0.6.4
 	github.com/onsi/ginkgo v1.16.5
-	github.com/onsi/gomega v1.45.1
+	github.com/onsi/gomega v1.47.4
 	github.com/prometheus/client_golang v1.25.0
 	github.com/robfig/cron v1.2.0
 	github.com/sirupsen/logrus v1.10.2
